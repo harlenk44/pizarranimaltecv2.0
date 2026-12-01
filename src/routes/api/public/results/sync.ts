@@ -2900,9 +2900,33 @@ export const Route = createFileRoute("/api/public/results/sync")({
     handlers: {
       GET: async ({ request }) => {
         await ensureCloudflareEnvFromRequest(request);
-        ensureServerDataInitialized();
 
         const reqUrl = new URL(request.url, "http://localhost");
+        if (reqUrl.searchParams.get("licensesOnly") === "1") {
+          loadServerLicenses();
+          loadServerAppSettings();
+          const forceLicensesSync = reqUrl.searchParams.get("forceSync") === "1";
+          await Promise.race([
+            syncLicensesWithSupabase(forceLicensesSync),
+            new Promise((resolve) => setTimeout(resolve, 2500)),
+          ]);
+          const cloudDiag = getSupabaseCloudDiagnostics();
+          return noStoreJson({
+            status: "ok",
+            requireLicense: serverLicenseState.requireLicense,
+            clientLicenses: serverLicenseState.licenses,
+            deletedIds: serverLicenseState.deletedIds || [],
+            deletedPins: serverLicenseState.deletedPins || [],
+            cloudLicenseConfigured: cloudDiag.configured,
+            cloudLicenseStorageMode: cloudDiag.configured ? "supabase" : "local-memory",
+            workspaceLicenseFileActive: isWorkspaceLicensesFileActive(),
+            cloudLicenseError: lastCloudLicenseReadError,
+            supabaseError: lastCloudLicenseReadErrorDetails,
+          });
+        }
+
+        ensureServerDataInitialized();
+
         const animalImageQuery = reqUrl.searchParams.get("animalImage");
         if (animalImageQuery) {
           await ensureCustomCatalogLoaded().catch(() => {});

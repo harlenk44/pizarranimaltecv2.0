@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { supabase } from "@/lib/supabase";
+import { isExternalSupabaseActive } from "@/integrations/supabase/client";
 import {
   KeyRound,
   Plus,
@@ -47,6 +48,7 @@ import {
   removeLocalLicenseOverride,
   saveLocalLicensesSnapshot,
   reconcileClientLicensesWithLocal,
+  LICENSE_CACHE_STORAGE_KEY,
   generateLicenseUuid,
   toSupabaseLicenseUuid,
   isValidUuid,
@@ -143,37 +145,27 @@ export default function LicensesManager() {
 
   const fetchLicenses = useCallback(async () => {
     try {
-      const res = await fetch("/api/public/results/sync", { cache: "no-store" });
-      if (res.ok) {
-        const data = await res.json();
-        const nextRequire =
-          typeof data.requireLicense === "boolean"
-            ? data.requireLicense
-            : requireLicenseRef.current;
-        if (typeof data.requireLicense === "boolean") {
-          setRequireLicense(data.requireLicense);
-        }
+      let directSbRows: ClientLicense[] | null = null;
+      let directSbRequire: boolean | null = null;
+      let directSbError: string | null = null;
 
-        let serverList: ClientLicense[] = Array.isArray(data.clientLicenses)
-          ? data.clientLicenses
-          : [];
-
-        // If external Supabase is configured in browser and server list failed to reach Supabase, also merge direct admin query
-        const sbUrl = import.meta.env["VITE_SUPABASE_URL"];
-        const isActiveSupabaseUrl =
-          typeof sbUrl === "string" &&
-          sbUrl.includes(".supabase.co") &&
-          !sbUrl.includes("ebpunrzbagmcdtammjqn.supabase.co") &&
-          !sbUrl.includes("dqpomustswauzejggfui.supabase.co") &&
-          !sbUrl.includes(".lovable.cloud");
-        if (isActiveSupabaseUrl) {
-          try {
-            const { data: sbRows, error: sbErr } = await supabase.from("licenses").select("*");
-            if (!sbErr && Array.isArray(sbRows) && sbRows.length > 0) {
-              const mappedSb: ClientLicense[] = sbRows.map((d: Record<string, unknown>) => ({
+      if (isExternalSupabaseActive()) {
+        try {
+          const { data: sbRows, error: sbErr } = await supabase.from("licenses").select("*");
+          if (sbErr) {
+            directSbError = sbErr.message;
+          } else if (Array.isArray(sbRows)) {
+            directSbRows = sbRows.map((d: Record<string, unknown>) => {
+              const rawNotes = typeof d["notes"] === "string" ? d["notes"] : "";
+              const pin = String(d["pin_code"] || "");
+              if (String(d["id"]) === "lic-master-admin" || pin === "291007") {
+                if (rawNotes.includes("||REQUIRE:0")) directSbRequire = false;
+                else if (rawNotes.includes("||REQUIRE:1")) directSbRequire = true;
+              }
+              return {
                 id: String(d["id"]),
                 client_name: String(d["client_name"] || "Cliente"),
-                pin_code: String(d["pin_code"] || ""),
+                pin_code: pin,
                 status: d["status"] === "paused" ? "paused" : "active",
                 expires_at: d["expires_at"]
                   ? new Date(d["expires_at"] as string).toISOString()
@@ -182,81 +174,150 @@ export default function LicensesManager() {
                 bound_device_ids: Array.isArray(d["bound_device_ids"])
                   ? (d["bound_device_ids"] as string[])
                   : [],
-                notes: typeof d["notes"] === "string" ? stripInternalMasterNotes(d["notes"]) : "",
+                notes: stripInternalMasterNotes(rawNotes),
                 created_at: d["created_at"]
                   ? new Date(d["created_at"] as string).toISOString()
                   : new Date().toISOString(),
-              }));
-              const mapById = new Map<string, ClientLicense>();
-              for (const l of serverList) mapById.set(l.id, l);
-              for (const l of mappedSb) mapById.set(l.id, l);
-              serverList = Array.from(mapById.values());
-            }
-          } catch {
-            // ignore
-          }
-        }
-
-        if (typeof data.cloudLicenseError === "string" && data.cloudLicenseError.trim()) {
-          setCloudErrorAlert(data.cloudLicenseError);
-        } else {
-          setCloudErrorAlert(null);
-        }
-        if (
-          data.cloudLicenseStorageMode === "supabase" ||
-          data.cloudLicenseStorageMode === "local-memory"
-        ) {
-          setCloudStorageMode(data.cloudLicenseStorageMode);
-        }
-        if (typeof data.workspaceLicenseFileActive === "boolean") {
-          setWorkspaceFileActive(data.workspaceLicenseFileActive);
-        }
-
-        const isEphemeralServer = data.cloudLicenseConfigured === false;
-        const reconciled = reconcileClientLicensesWithLocal(
-          serverList,
-          data.deletedIds,
-          data.deletedPins,
-          { allowOverrideServer: true, preserveLocalOnEphemeralServer: isEphemeralServer },
-        );
-        let finalLicenses: ClientLicense[] = reconciled.licenses;
-
-        if (!data.cloudLicenseError && reconciled.needsServerSync.length > 0) {
-          try {
-            const restoreRes = await fetch("/api/public/results/sync", {
-              method: "PUT",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                licenseAction: {
-                  type: "restore_batch",
-                  licenses: reconciled.needsServerSync,
-                },
-              }),
+              };
             });
-            if (restoreRes.ok) {
-              const restoreData = await restoreRes.json();
-              if (
-                restoreData.cloudLicenseSyncOk === true &&
-                Array.isArray(restoreData.clientLicenses)
-              ) {
-                finalLicenses = reconcileClientLicensesWithLocal(
-                  restoreData.clientLicenses,
-                  restoreData.deletedIds,
-                  restoreData.deletedPins,
-                  { allowOverrideServer: true, preserveLocalOnEphemeralServer: isEphemeralServer },
-                ).licenses;
+          }
+        } catch (err) {
+          directSbError = err instanceof Error ? err.message : String(err);
+        }
+      }
+
+      let serverData: Record<string, unknown> | null = null;
+      let serverFetchError: string | null = null;
+      try {
+        const res = await fetch("/api/public/results/sync?licensesOnly=1", { cache: "no-store" });
+        if (res.ok) {
+          serverData = (await res.json()) as Record<string, unknown>;
+        } else {
+          serverFetchError = `Error HTTP ${res.status} al consultar el servidor de licencias.`;
+        }
+      } catch (err) {
+        serverFetchError = err instanceof Error ? err.message : String(err);
+      }
+
+      if (!serverData && directSbRows === null) {
+        let cachedLicenses: ClientLicense[] = [];
+        let cachedRequire = requireLicenseRef.current;
+        if (typeof window !== "undefined") {
+          try {
+            const rawCache = localStorage.getItem(LICENSE_CACHE_STORAGE_KEY);
+            if (rawCache) {
+              const parsed = JSON.parse(rawCache) as {
+                requireLicense?: boolean;
+                licenses?: ClientLicense[];
+              };
+              if (typeof parsed.requireLicense === "boolean") {
+                cachedRequire = parsed.requireLicense;
+              }
+              if (Array.isArray(parsed.licenses)) {
+                cachedLicenses = parsed.licenses;
               }
             }
           } catch {
             // ignore
           }
         }
-
-        saveLocalLicensesSnapshot(nextRequire, finalLicenses);
-        setLicenses(finalLicenses);
+        if (cachedLicenses.length > 0) {
+          setRequireLicense(cachedRequire);
+          setLicenses(cachedLicenses);
+        }
+        setCloudErrorAlert(
+          directSbError || serverFetchError || "No se pudieron consultar las licencias en la nube.",
+        );
+        return;
       }
-    } catch {
-      // ignore
+
+      const nextRequire =
+        typeof serverData?.["requireLicense"] === "boolean"
+          ? (serverData["requireLicense"] as boolean)
+          : directSbRequire !== null
+            ? directSbRequire
+            : requireLicenseRef.current;
+      setRequireLicense(nextRequire);
+
+      let mergedList: ClientLicense[] = Array.isArray(serverData?.["clientLicenses"])
+        ? [...(serverData["clientLicenses"] as ClientLicense[])]
+        : [];
+      if (directSbRows && directSbRows.length > 0) {
+        const mapById = new Map<string, ClientLicense>();
+        for (const l of mergedList) mapById.set(l.id, l);
+        for (const l of directSbRows) mapById.set(l.id, l);
+        mergedList = Array.from(mapById.values());
+      }
+
+      if (
+        typeof serverData?.["cloudLicenseError"] === "string" &&
+        (serverData["cloudLicenseError"] as string).trim() &&
+        directSbRows === null
+      ) {
+        setCloudErrorAlert(serverData["cloudLicenseError"] as string);
+      } else {
+        setCloudErrorAlert(null);
+      }
+
+      if (
+        serverData?.["cloudLicenseStorageMode"] === "supabase" ||
+        serverData?.["cloudLicenseStorageMode"] === "local-memory"
+      ) {
+        setCloudStorageMode(serverData["cloudLicenseStorageMode"] as "supabase" | "local-memory");
+      } else if (directSbRows !== null) {
+        setCloudStorageMode("supabase");
+      }
+
+      if (typeof serverData?.["workspaceLicenseFileActive"] === "boolean") {
+        setWorkspaceFileActive(serverData["workspaceLicenseFileActive"] as boolean);
+      }
+
+      const isEphemeralServer = serverData ? serverData["cloudLicenseConfigured"] === false : false;
+      const reconciled = reconcileClientLicensesWithLocal(
+        mergedList,
+        Array.isArray(serverData?.["deletedIds"])
+          ? (serverData["deletedIds"] as string[])
+          : undefined,
+        Array.isArray(serverData?.["deletedPins"])
+          ? (serverData["deletedPins"] as string[])
+          : undefined,
+        { allowOverrideServer: true, preserveLocalOnEphemeralServer: isEphemeralServer },
+      );
+      let finalLicenses: ClientLicense[] = reconciled.licenses;
+
+      if (serverData && !serverData["cloudLicenseError"] && reconciled.needsServerSync.length > 0) {
+        try {
+          const restoreRes = await fetch("/api/public/results/sync", {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              licenseAction: {
+                type: "restore_batch",
+                licenses: reconciled.needsServerSync,
+              },
+            }),
+          });
+          if (restoreRes.ok) {
+            const restoreData = await restoreRes.json();
+            if (
+              restoreData.cloudLicenseSyncOk === true &&
+              Array.isArray(restoreData.clientLicenses)
+            ) {
+              finalLicenses = reconcileClientLicensesWithLocal(
+                restoreData.clientLicenses,
+                restoreData.deletedIds,
+                restoreData.deletedPins,
+                { allowOverrideServer: true, preserveLocalOnEphemeralServer: isEphemeralServer },
+              ).licenses;
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      saveLocalLicensesSnapshot(nextRequire, finalLicenses);
+      setLicenses(finalLicenses);
     } finally {
       setLoading(false);
     }
@@ -369,14 +430,7 @@ export default function LicensesManager() {
     let directCloudOk = false;
     let directCloudError: string | null = null;
     let accessToken: string | null = null;
-    const sbUrl = import.meta.env["VITE_SUPABASE_URL"];
-    const isActiveSupabaseUrl =
-      typeof sbUrl === "string" &&
-      sbUrl.includes(".supabase.co") &&
-      !sbUrl.includes("ebpunrzbagmcdtammjqn.supabase.co") &&
-      !sbUrl.includes("dqpomustswauzejggfui.supabase.co") &&
-      !sbUrl.includes(".lovable.cloud");
-    if (isActiveSupabaseUrl) {
+    if (isExternalSupabaseActive()) {
       try {
         const { data: sessionData } = await supabase.auth.getSession();
         const rawTok = sessionData.session?.access_token ?? null;

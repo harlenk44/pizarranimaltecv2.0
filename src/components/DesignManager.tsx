@@ -18,6 +18,7 @@ import {
   ShieldAlert,
 } from "lucide-react";
 import { supabase } from "@/lib/supabase";
+import { isExternalSupabaseActive } from "@/integrations/supabase/client";
 import { useBoardSettings } from "@/context/BoardSettingsContext";
 import {
   type VoiceSettings,
@@ -45,6 +46,7 @@ import {
   saveLocalLicenseOverride,
   saveLocalLicensesSnapshot,
   reconcileClientLicensesWithLocal,
+  LICENSE_CACHE_STORAGE_KEY,
   type ClientVoiceConfig,
   type ClientDesignConfig,
 } from "@/lib/license-lotteries";
@@ -54,18 +56,10 @@ import {
   type ClientLicense,
   sanitizeAppSettingsForSupabase,
   packMasterNotesWithGlobalSettings,
+  stripInternalMasterNotes,
 } from "@/lib/types";
 
-const hasExternalSupabase = (() => {
-  const sbUrl = import.meta.env["VITE_SUPABASE_URL"];
-  return (
-    typeof sbUrl === "string" &&
-    sbUrl.includes(".supabase.co") &&
-    !sbUrl.includes("ebpunrzbagmcdtammjqn.supabase.co") &&
-    !sbUrl.includes("dqpomustswauzejggfui.supabase.co") &&
-    !sbUrl.includes(".lovable.cloud")
-  );
-})();
+const hasExternalSupabase = isExternalSupabaseActive();
 
 export default function DesignManager() {
   const { settings, updateSettings } = useBoardSettings();
@@ -108,25 +102,103 @@ export default function DesignManager() {
 
   // Load client licenses so admin can customize design & voice per user/PIN
   const fetchClientLicenses = useCallback(async () => {
+    let directSbRows: ClientLicense[] | null = null;
+    let directSbRequire: boolean | null = null;
+
+    if (isExternalSupabaseActive()) {
+      try {
+        const { data: sbRows, error: sbErr } = await supabase.from("licenses").select("*");
+        if (!sbErr && Array.isArray(sbRows)) {
+          directSbRows = sbRows.map((d: Record<string, unknown>) => {
+            const rawNotes = typeof d["notes"] === "string" ? d["notes"] : "";
+            const pin = String(d["pin_code"] || "");
+            if (String(d["id"]) === "lic-master-admin" || pin === "291007") {
+              if (rawNotes.includes("||REQUIRE:0")) directSbRequire = false;
+              else if (rawNotes.includes("||REQUIRE:1")) directSbRequire = true;
+            }
+            return {
+              id: String(d["id"]),
+              client_name: String(d["client_name"] || "Cliente"),
+              pin_code: pin,
+              status: d["status"] === "paused" ? "paused" : "active",
+              expires_at: d["expires_at"]
+                ? new Date(d["expires_at"] as string).toISOString()
+                : null,
+              max_devices: Number(d["max_devices"]) || 1,
+              bound_device_ids: Array.isArray(d["bound_device_ids"])
+                ? (d["bound_device_ids"] as string[])
+                : [],
+              notes: stripInternalMasterNotes(rawNotes),
+              created_at: d["created_at"]
+                ? new Date(d["created_at"] as string).toISOString()
+                : new Date().toISOString(),
+            };
+          });
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    let serverData: Record<string, unknown> | null = null;
     try {
-      const res = await fetch("/api/public/results/sync", { cache: "no-store" });
+      const res = await fetch("/api/public/results/sync?licensesOnly=1", { cache: "no-store" });
       if (res.ok) {
-        const data = await res.json();
-        if (typeof data.requireLicense === "boolean") {
-          setRequireLicenseFlag(data.requireLicense);
-        }
-        if (Array.isArray(data.clientLicenses)) {
-          const reconciled = reconcileClientLicensesWithLocal(
-            data.clientLicenses,
-            data.deletedIds,
-            data.deletedPins,
-          );
-          setLicenses(reconciled.licenses);
-        }
+        serverData = (await res.json()) as Record<string, unknown>;
       }
     } catch {
       // ignore
     }
+
+    if (!serverData && directSbRows === null) {
+      if (typeof window !== "undefined") {
+        try {
+          const rawCache = localStorage.getItem(LICENSE_CACHE_STORAGE_KEY);
+          if (rawCache) {
+            const parsed = JSON.parse(rawCache) as {
+              requireLicense?: boolean;
+              licenses?: ClientLicense[];
+            };
+            if (typeof parsed.requireLicense === "boolean") {
+              setRequireLicenseFlag(parsed.requireLicense);
+            }
+            if (Array.isArray(parsed.licenses)) {
+              setLicenses(parsed.licenses);
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+      return;
+    }
+
+    if (typeof serverData?.["requireLicense"] === "boolean") {
+      setRequireLicenseFlag(serverData["requireLicense"] as boolean);
+    } else if (directSbRequire !== null) {
+      setRequireLicenseFlag(directSbRequire);
+    }
+
+    let mergedList: ClientLicense[] = Array.isArray(serverData?.["clientLicenses"])
+      ? [...(serverData["clientLicenses"] as ClientLicense[])]
+      : [];
+    if (directSbRows && directSbRows.length > 0) {
+      const mapById = new Map<string, ClientLicense>();
+      for (const l of mergedList) mapById.set(l.id, l);
+      for (const l of directSbRows) mapById.set(l.id, l);
+      mergedList = Array.from(mapById.values());
+    }
+
+    const reconciled = reconcileClientLicensesWithLocal(
+      mergedList,
+      Array.isArray(serverData?.["deletedIds"])
+        ? (serverData["deletedIds"] as string[])
+        : undefined,
+      Array.isArray(serverData?.["deletedPins"])
+        ? (serverData["deletedPins"] as string[])
+        : undefined,
+    );
+    setLicenses(reconciled.licenses);
   }, []);
 
   useEffect(() => {
