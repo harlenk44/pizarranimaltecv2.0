@@ -7,12 +7,13 @@ const USER_AGENT =
 const MAX_SERVER_TTS_CACHE = 80;
 const serverTtsCache = new Map<string, Uint8Array>();
 
-function splitTextIntoChunks(text: string, maxLen = 185): string[] {
+function splitTextIntoChunks(text: string, maxLen = 180): string[] {
   const cleaned = text.trim().replace(/\s+/g, " ");
   if (cleaned.length <= maxLen) return [cleaned];
 
-  // Split by sentence boundaries first
-  const parts = cleaned.split(/(?<=[.!?;])\s+/);
+  // Split by sentence boundaries first, then commas if a sentence exceeds maxLen
+  const sentences = cleaned.split(/(?<=[.!?;])\s+/);
+  const parts = sentences.flatMap((s) => (s.length <= maxLen ? [s] : s.split(/(?<=,)\s+/)));
   const chunks: string[] = [];
   let current = "";
 
@@ -36,6 +37,21 @@ function splitTextIntoChunks(text: string, maxLen = 185): string[] {
     }
     return sub;
   });
+}
+
+function stripLeadingId3v2(bytes: Uint8Array): Uint8Array {
+  if (bytes.byteLength >= 10 && bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) {
+    const tagSize =
+      ((bytes[6]! & 0x7f) << 21) |
+      ((bytes[7]! & 0x7f) << 14) |
+      ((bytes[8]! & 0x7f) << 7) |
+      (bytes[9]! & 0x7f);
+    const offset = 10 + tagSize;
+    if (offset < bytes.byteLength) {
+      return bytes.subarray(offset);
+    }
+  }
+  return bytes;
 }
 
 export const Route = createFileRoute("/api/tts")({
@@ -63,9 +79,9 @@ export const Route = createFileRoute("/api/tts")({
             });
           }
 
-          const chunks = splitTextIntoChunks(text, 185);
+          const chunks = splitTextIntoChunks(text, 180);
           const controller = new AbortController();
-          const timeoutId = setTimeout(() => controller.abort(), 2200);
+          const timeoutId = setTimeout(() => controller.abort(), 4500);
 
           let buffers: ArrayBuffer[];
           try {
@@ -90,12 +106,16 @@ export const Route = createFileRoute("/api/tts")({
             clearTimeout(timeoutId);
           }
 
-          const totalLength = buffers.reduce((acc, b) => acc + b.byteLength, 0);
+          const parts = buffers.map((b, idx) => {
+            const view = new Uint8Array(b);
+            return idx === 0 ? view : stripLeadingId3v2(view);
+          });
+          const totalLength = parts.reduce((acc, p) => acc + p.byteLength, 0);
           const combined = new Uint8Array(totalLength);
           let offset = 0;
-          for (const b of buffers) {
-            combined.set(new Uint8Array(b), offset);
-            offset += b.byteLength;
+          for (const part of parts) {
+            combined.set(part, offset);
+            offset += part.byteLength;
           }
 
           if (combined.byteLength > 0) {

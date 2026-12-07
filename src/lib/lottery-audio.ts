@@ -22,11 +22,11 @@ export interface VoiceSettings {
 
 const STORAGE_KEY_VOICE = "lottery_voice_settings";
 
-/** Maximum wait time (2.5s) for network TTS before falling back to native device voice */
-const NETWORK_TTS_TIMEOUT_MS = 2500;
+/** Maximum wait time (4.5s) for network TTS before falling back to native device voice */
+const NETWORK_TTS_TIMEOUT_MS = 4500;
 
-/** Maximum number of synthesized phrases kept in RAM for 0ms instant replay */
-const MAX_TTS_CACHE_ENTRIES = 50;
+/** Maximum number of synthesized chunks kept in RAM for 0ms instant replay */
+const MAX_TTS_CACHE_ENTRIES = 100;
 
 /** In-memory cache mapping TTS text+lang to raw MP3 ArrayBuffer */
 const ttsAudioBufferCache = new Map<string, ArrayBuffer>();
@@ -40,11 +40,12 @@ export const DEFAULT_VOICE_SETTINGS: VoiceSettings = {
 };
 
 let currentAudio: HTMLAudioElement | null = null;
-let currentBufferSource: AudioBufferSourceNode | null = null;
+let currentBufferSources: AudioBufferSourceNode[] = [];
 let currentFetchAbort: AbortController | null = null;
 let sharedAudioContext: AudioContext | null = null;
 let activeUtterance: SpeechSynthesisUtterance | null = null;
 let speechKeepAliveTimer: ReturnType<typeof setInterval> | null = null;
+let activePlaybackCancel: (() => void) | null = null;
 let activeSpeechToken = 0;
 let audioUnlocked = false;
 let speechUnlocked = false;
@@ -568,7 +569,8 @@ function speakWithBrowserSynthesis(
 
       try {
         clearSpeechKeepAlive();
-        if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
+        const wasBusy = window.speechSynthesis.speaking || window.speechSynthesis.pending;
+        if (wasBusy) {
           window.speechSynthesis.cancel();
         }
         if (window.speechSynthesis.paused) {
@@ -576,97 +578,139 @@ function speakWithBrowserSynthesis(
         }
 
         // Pequeña pausa tras cancel() para evitar bug en Chrome/Android TV donde cancel() anula el nuevo speak()
-        setTimeout(() => {
-          if (myToken !== activeSpeechToken) {
-            resolve(false);
-            return;
-          }
-
-          try {
-            const locucion = new SpeechSynthesisUtterance(normalizedText);
-            activeUtterance = locucion; // Mantener referencia global para que el GC no corte el audio
-            locucion.lang = "es-419";
-            locucion.rate = Math.max(0.75, Math.min(1.25, settings.rate || 0.98));
-            locucion.pitch = Math.max(0.75, Math.min(1.25, settings.pitch || 1.02));
-            locucion.volume = 1;
-
-            const voces = window.speechSynthesis.getVoices();
-            const availableSpanish = getAvailableSpanishVoices();
-            let selectedVoice: SpeechSynthesisVoice | undefined;
-
-            if (settings.voiceUri) {
-              selectedVoice = voces.find((v) => v.voiceURI === settings.voiceUri);
+        setTimeout(
+          () => {
+            if (myToken !== activeSpeechToken) {
+              resolve(false);
+              return;
             }
 
-            if (!selectedVoice) {
-              selectedVoice =
-                voces.find((v) => {
-                  const l = (v?.lang || "").toLowerCase();
-                  return (
-                    l.startsWith("es-ve") ||
-                    l.startsWith("es-419") ||
-                    l.startsWith("es-mx") ||
-                    l.startsWith("es-us") ||
-                    l.startsWith("es-co") ||
-                    l.startsWith("es-ar") ||
-                    l.startsWith("es-cl") ||
-                    l.startsWith("es-pe")
-                  );
-                }) ??
-                availableSpanish[0] ??
-                voces.find((v) => (v?.lang || "").toLowerCase().startsWith("es"));
-            }
+            try {
+              const locucion = new SpeechSynthesisUtterance(normalizedText);
+              activeUtterance = locucion; // Mantener referencia global para que el GC no corte el audio
+              locucion.lang = "es-419";
+              locucion.rate = Math.max(0.75, Math.min(1.25, settings.rate || 0.98));
+              locucion.pitch = Math.max(0.75, Math.min(1.25, settings.pitch || 1.02));
+              locucion.volume = 1;
 
-            if (selectedVoice) {
-              locucion.voice = selectedVoice;
-              locucion.lang = selectedVoice.lang;
-            }
+              const voces = window.speechSynthesis.getVoices();
+              const availableSpanish = getAvailableSpanishVoices();
+              let selectedVoice: SpeechSynthesisVoice | undefined;
 
-            let finished = false;
-            const finish = (success: boolean) => {
-              if (finished) return;
-              finished = true;
-              clearSpeechKeepAlive();
-              if (activeUtterance === locucion) {
-                activeUtterance = null;
+              if (settings.voiceUri) {
+                selectedVoice = voces.find((v) => v.voiceURI === settings.voiceUri);
               }
-              if (success && myToken === activeSpeechToken) {
-                onEnd?.();
-              }
-              resolve(success);
-            };
 
-            locucion.onstart = () => {
-              if (myToken === activeSpeechToken) onStart?.();
-            };
-            locucion.onend = () => {
-              finish(true);
-            };
-            locucion.onerror = (ev) => {
-              if (ev.error === "canceled" || ev.error === "interrupted") {
-                finish(true);
-              } else {
-                finish(false);
+              if (!selectedVoice) {
+                selectedVoice =
+                  voces.find((v) => {
+                    const l = (v?.lang || "").toLowerCase();
+                    return (
+                      l.startsWith("es-ve") ||
+                      l.startsWith("es-419") ||
+                      l.startsWith("es-mx") ||
+                      l.startsWith("es-us") ||
+                      l.startsWith("es-co") ||
+                      l.startsWith("es-ar") ||
+                      l.startsWith("es-cl") ||
+                      l.startsWith("es-pe")
+                    );
+                  }) ??
+                  availableSpanish[0] ??
+                  voces.find((v) => (v?.lang || "").toLowerCase().startsWith("es"));
               }
-            };
 
-            // Keep-alive cada 4 segundos para evitar el corte de 15s en Chrome / Smart TVs
-            speechKeepAliveTimer = setInterval(() => {
-              if (typeof window !== "undefined" && "speechSynthesis" in window) {
-                if (window.speechSynthesis.paused) {
-                  window.speechSynthesis.resume();
+              if (selectedVoice) {
+                locucion.voice = selectedVoice;
+                locucion.lang = selectedVoice.lang;
+              }
+
+              let finished = false;
+              let hasStarted = false;
+              let startWatchdog: ReturnType<typeof setTimeout> | null = null;
+              let maxWatchdog: ReturnType<typeof setTimeout> | null = null;
+
+              const finish = (success: boolean) => {
+                if (finished) return;
+                finished = true;
+                if (activePlaybackCancel === cancelWait) {
+                  activePlaybackCancel = null;
                 }
-              }
-            }, 4000);
+                if (startWatchdog) clearTimeout(startWatchdog);
+                if (maxWatchdog) clearTimeout(maxWatchdog);
+                clearSpeechKeepAlive();
+                if (activeUtterance === locucion) {
+                  activeUtterance = null;
+                }
+                if (success && myToken === activeSpeechToken) {
+                  onEnd?.();
+                }
+                resolve(success);
+              };
+              const cancelWait = () => finish(false);
+              activePlaybackCancel = cancelWait;
 
-            window.speechSynthesis.speak(locucion);
-            if (window.speechSynthesis.paused) {
-              window.speechSynthesis.resume();
+              locucion.onstart = () => {
+                hasStarted = true;
+                if (startWatchdog) {
+                  clearTimeout(startWatchdog);
+                  startWatchdog = null;
+                }
+                if (myToken === activeSpeechToken) onStart?.();
+              };
+              locucion.onend = () => {
+                finish(true);
+              };
+              locucion.onerror = () => {
+                // Nunca marcar "canceled" o "interrupted" como éxito: si lo interrumpió stopAllAudio(),
+                // myToken !== activeSpeechToken evita el aviso; si lo bloqueó el navegador/TV, debe reportar fallo.
+                finish(false);
+              };
+
+              // Watchdog de inicio: si en 2.5s no arrancó, el navegador/TV bloqueó o carece de voces
+              startWatchdog = setTimeout(() => {
+                if (!finished && !hasStarted && !window.speechSynthesis.speaking) {
+                  try {
+                    window.speechSynthesis.cancel();
+                  } catch {
+                    // ignore
+                  }
+                  finish(false);
+                }
+              }, 2500);
+
+              // Watchdog de duración máxima por si onend nunca llega en WebViews/Smart TVs
+              const maxMs = Math.max(12000, Math.ceil((normalizedText.length / 8) * 1000) + 5000);
+              maxWatchdog = setTimeout(() => {
+                if (!finished) {
+                  try {
+                    window.speechSynthesis.cancel();
+                  } catch {
+                    // ignore
+                  }
+                  finish(hasStarted);
+                }
+              }, maxMs);
+
+              // Keep-alive cada 4 segundos para evitar el corte de 15s en Chrome / Smart TVs
+              speechKeepAliveTimer = setInterval(() => {
+                if (typeof window !== "undefined" && "speechSynthesis" in window) {
+                  if (window.speechSynthesis.paused) {
+                    window.speechSynthesis.resume();
+                  }
+                }
+              }, 4000);
+
+              window.speechSynthesis.speak(locucion);
+              if (window.speechSynthesis.paused) {
+                window.speechSynthesis.resume();
+              }
+            } catch {
+              resolve(false);
             }
-          } catch {
-            resolve(false);
-          }
-        }, 60);
+          },
+          wasBusy ? 90 : 15,
+        );
       } catch {
         resolve(false);
       }
@@ -696,7 +740,43 @@ function speakWithBrowserSynthesis(
 }
 
 /**
- * Fetches TTS audio with a strict 2.5-second timeout and stores it in the RAM cache
+ * Splits normalized speech text into chunks <= 180 chars along natural sentence/comma boundaries
+ * so every /api/tts call returns a single clean MP3 stream without raw multi-header concatenation.
+ */
+function splitTextIntoSpeechChunks(text: string, maxLen = 180): string[] {
+  const cleaned = text.trim().replace(/\s+/g, " ");
+  if (!cleaned) return [];
+  if (cleaned.length <= maxLen) return [cleaned];
+
+  const sentences = cleaned.split(/(?<=[.!?;])\s+/);
+  const parts = sentences.flatMap((s) => (s.length <= maxLen ? [s] : s.split(/(?<=,)\s+/)));
+  const chunks: string[] = [];
+  let current = "";
+
+  for (const part of parts) {
+    if (!current) {
+      current = part;
+    } else if ((current + " " + part).length <= maxLen) {
+      current += " " + part;
+    } else {
+      chunks.push(current);
+      current = part;
+    }
+  }
+  if (current) chunks.push(current);
+
+  return chunks.flatMap((c) => {
+    if (c.length <= maxLen) return [c];
+    const sub: string[] = [];
+    for (let i = 0; i < c.length; i += maxLen) {
+      sub.push(c.slice(i, i + maxLen));
+    }
+    return sub;
+  });
+}
+
+/**
+ * Fetches TTS audio for a single <=180-char chunk with timeout and RAM cache
  * so repeated announcements play in 0ms without network consumption.
  */
 async function fetchTtsArrayBufferWithCache(
@@ -752,10 +832,104 @@ async function fetchTtsArrayBufferWithCache(
   }
 }
 
+async function fetchTtsChunksWithCache(
+  chunks: string[],
+  lang = "es-US",
+  signal?: AbortSignal,
+): Promise<ArrayBuffer[] | null> {
+  if (chunks.length === 0) return null;
+  const results = await Promise.all(
+    chunks.map((chunk) => fetchTtsArrayBufferWithCache(chunk, lang, signal)),
+  );
+  if (results.some((buf) => !buf || buf.byteLength === 0)) {
+    return null;
+  }
+  return results as ArrayBuffer[];
+}
+
+function stopScheduledBufferSources(): void {
+  for (const src of currentBufferSources) {
+    try {
+      src.onended = null;
+      src.stop();
+      src.disconnect();
+    } catch {
+      // ignore
+    }
+  }
+  currentBufferSources = [];
+}
+
+function playSingleHtmlAudioChunk(
+  rawBuffer: ArrayBuffer,
+  clampedRate: number,
+  myToken: number,
+  onFirstStart?: () => void,
+): Promise<boolean> {
+  return new Promise((resolve) => {
+    try {
+      const blob = new Blob([rawBuffer.slice(0)], { type: "audio/mpeg" });
+      const blobUrl = URL.createObjectURL(blob);
+      const audio = new Audio(blobUrl);
+      audio.volume = 1;
+      audio.playbackRate = clampedRate;
+      currentAudio = audio;
+
+      let settled = false;
+      let safetyTimer: ReturnType<typeof setTimeout> | null = setTimeout(
+        () => settle(false),
+        20000,
+      );
+
+      const settle = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        if (activePlaybackCancel === cancelChunk) {
+          activePlaybackCancel = null;
+        }
+        if (safetyTimer) {
+          clearTimeout(safetyTimer);
+          safetyTimer = null;
+        }
+        audio.onplay = null;
+        audio.onended = null;
+        audio.onerror = null;
+        audio.onloadedmetadata = null;
+        URL.revokeObjectURL(blobUrl);
+        if (currentAudio === audio) currentAudio = null;
+        resolve(ok && myToken === activeSpeechToken);
+      };
+      const cancelChunk = () => settle(false);
+      activePlaybackCancel = cancelChunk;
+
+      audio.onloadedmetadata = () => {
+        if (Number.isFinite(audio.duration) && audio.duration > 0) {
+          if (safetyTimer) clearTimeout(safetyTimer);
+          const ms = Math.max(4000, Math.ceil((audio.duration / clampedRate) * 1000) + 2500);
+          safetyTimer = setTimeout(() => settle(false), ms);
+        }
+      };
+
+      audio.onplay = () => {
+        if (myToken === activeSpeechToken) onFirstStart?.();
+      };
+      audio.onended = () => settle(true);
+      audio.onerror = () => settle(false);
+
+      const playPromise = audio.play();
+      if (playPromise !== undefined && typeof playPromise?.catch === "function") {
+        playPromise.catch(() => settle(false));
+      }
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
 /**
  * Plays natural Latin American Spanish speech through the unified Web Audio API (AudioContext)
  * channel shared with `playLotteryChime()`.
- * - Uses a strict 2.5s timeout on slow connections so it immediately falls back to native SpeechSynthesis.
+ * - Splits long phrases into standalone <=180-char MP3 chunks so every browser/Smart TV decodes cleanly.
  * - Uses in-memory ArrayBuffer cache for 0ms instant playback on repeat.
  */
 export function playNaturalSpanishAudio(
@@ -764,21 +938,13 @@ export function playNaturalSpanishAudio(
   onEnd?: () => void,
   token?: number,
   rate = 0.98,
+  prefetchedChunks?: ArrayBuffer[] | null,
 ): Promise<boolean> {
   const normalizedText = normalizeTextForSpeech(text);
   return new Promise((resolve) => {
     const myToken = token ?? ++activeSpeechToken;
 
-    if (currentBufferSource) {
-      try {
-        currentBufferSource.onended = null;
-        currentBufferSource.stop();
-        currentBufferSource.disconnect();
-      } catch {
-        // ignore
-      }
-      currentBufferSource = null;
-    }
+    stopScheduledBufferSources();
 
     if (currentFetchAbort) {
       try {
@@ -814,12 +980,20 @@ export function playNaturalSpanishAudio(
     currentFetchAbort = abortCtrl;
 
     (async () => {
-      const rawBuffer = await fetchTtsArrayBufferWithCache(
-        normalizedText,
-        "es-US",
-        abortCtrl.signal,
-      );
-      if (!rawBuffer || myToken !== activeSpeechToken) {
+      const chunkBuffers =
+        prefetchedChunks && prefetchedChunks.length > 0
+          ? prefetchedChunks
+          : await fetchTtsChunksWithCache(
+              splitTextIntoSpeechChunks(normalizedText, 180),
+              "es-US",
+              abortCtrl.signal,
+            );
+
+      if (currentFetchAbort === abortCtrl) {
+        currentFetchAbort = null;
+      }
+
+      if (!chunkBuffers || chunkBuffers.length === 0 || myToken !== activeSpeechToken) {
         resolve(false);
         return;
       }
@@ -835,28 +1009,38 @@ export function playNaturalSpanishAudio(
             ]);
           }
           if (ctx.state === "running") {
-            // Clone buffer with .slice(0) so cached ArrayBuffer is never detached by decodeAudioData
-            const decodedAudio = await ctx.decodeAudioData(rawBuffer.slice(0));
+            // Clone each buffer with .slice(0) so cached ArrayBuffers are never detached by decodeAudioData
+            const decodedChunks = await Promise.all(
+              chunkBuffers.map((buf) => ctx.decodeAudioData(buf.slice(0))),
+            );
             if (myToken !== activeSpeechToken) {
               resolve(false);
               return;
             }
 
-            const source = ctx.createBufferSource();
-            source.buffer = decodedAudio;
-            source.playbackRate.value = clampedRate;
+            const baseStartTime = ctx.currentTime;
+            let scheduleTime = baseStartTime;
+            const sources: AudioBufferSourceNode[] = [];
 
-            const gainNode = ctx.createGain();
-            gainNode.gain.value = 1.0;
-            source.connect(gainNode);
-            gainNode.connect(ctx.destination);
+            for (const decodedAudio of decodedChunks) {
+              const source = ctx.createBufferSource();
+              source.buffer = decodedAudio;
+              source.playbackRate.value = clampedRate;
 
-            currentBufferSource = source;
+              const gainNode = ctx.createGain();
+              gainNode.gain.value = 1.0;
+              source.connect(gainNode);
+              gainNode.connect(ctx.destination);
+
+              sources.push(source);
+              source.start(scheduleTime);
+              scheduleTime += decodedAudio.duration / clampedRate + 0.03;
+            }
+
+            currentBufferSources = sources;
             let settled = false;
-            const safetyMs = Math.max(
-              4000,
-              Math.ceil((decodedAudio.duration / clampedRate) * 1000) + 2500,
-            );
+            const totalDurationMs = Math.ceil((scheduleTime - baseStartTime) * 1000);
+            const safetyMs = Math.max(4000, totalDurationMs + 2500);
             const safetyTimer = setTimeout(() => {
               finish(true);
             }, safetyMs);
@@ -864,60 +1048,61 @@ export function playNaturalSpanishAudio(
             const finish = (ok: boolean) => {
               if (settled) return;
               settled = true;
+              if (activePlaybackCancel === cancelCtx) {
+                activePlaybackCancel = null;
+              }
               clearTimeout(safetyTimer);
-              if (currentBufferSource === source) {
-                currentBufferSource = null;
+              if (currentBufferSources === sources) {
+                currentBufferSources = [];
               }
               if (myToken === activeSpeechToken) {
                 onEnd?.();
               }
               resolve(ok);
             };
+            const cancelCtx = () => finish(false);
+            activePlaybackCancel = cancelCtx;
 
-            source.onended = () => finish(true);
+            const lastSource = sources[sources.length - 1];
+            if (lastSource) {
+              lastSource.onended = () => finish(true);
+            } else {
+              finish(true);
+            }
 
             if (myToken === activeSpeechToken) {
               onStart?.();
             }
-            source.start(0);
             return;
           }
         } catch {
+          stopScheduledBufferSources();
           // If decodeAudioData fails or AudioContext stays suspended, fall through to HTMLAudioElement
         }
       }
 
-      // 2. Secondary Playback Fallback: Blob URL via HTMLAudioElement
+      // 2. Secondary Playback Fallback: Blob URL via HTMLAudioElement (chunk by chunk)
       try {
-        const blob = new Blob([rawBuffer.slice(0)], { type: "audio/mpeg" });
-        const blobUrl = URL.createObjectURL(blob);
-        const audio = new Audio(blobUrl);
-        audio.volume = 1;
-        audio.playbackRate = clampedRate;
-        currentAudio = audio;
-
-        let settled = false;
-        const settle = (ok: boolean) => {
-          if (settled) return;
-          settled = true;
-          URL.revokeObjectURL(blobUrl);
-          if (currentAudio === audio) currentAudio = null;
-          if (ok && myToken === activeSpeechToken) {
-            onEnd?.();
+        for (let i = 0; i < chunkBuffers.length; i++) {
+          if (myToken !== activeSpeechToken) {
+            resolve(false);
+            return;
           }
-          resolve(ok);
-        };
-
-        audio.onplay = () => {
-          if (myToken === activeSpeechToken) onStart?.();
-        };
-        audio.onended = () => settle(true);
-        audio.onerror = () => settle(false);
-
-        const playPromise = audio.play();
-        if (playPromise !== undefined && typeof playPromise?.catch === "function") {
-          playPromise.catch(() => settle(false));
+          const ok = await playSingleHtmlAudioChunk(
+            chunkBuffers[i]!,
+            clampedRate,
+            myToken,
+            i === 0 ? onStart : undefined,
+          );
+          if (!ok) {
+            resolve(false);
+            return;
+          }
         }
+        if (myToken === activeSpeechToken) {
+          onEnd?.();
+        }
+        resolve(true);
       } catch {
         resolve(false);
       }
@@ -930,6 +1115,16 @@ export function stopAllAudio(): void {
   clearSpeechKeepAlive();
   activeUtterance = null;
 
+  if (activePlaybackCancel) {
+    const cancel = activePlaybackCancel;
+    activePlaybackCancel = null;
+    try {
+      cancel();
+    } catch {
+      // ignore
+    }
+  }
+
   if (currentFetchAbort) {
     try {
       currentFetchAbort.abort();
@@ -939,16 +1134,7 @@ export function stopAllAudio(): void {
     currentFetchAbort = null;
   }
 
-  if (currentBufferSource) {
-    try {
-      currentBufferSource.onended = null;
-      currentBufferSource.stop();
-      currentBufferSource.disconnect();
-    } catch {
-      // ignore
-    }
-    currentBufferSource = null;
-  }
+  stopScheduledBufferSources();
 
   if (currentAudio) {
     try {
@@ -988,7 +1174,7 @@ export interface SpeakOptions {
 /**
  * Speaks the lottery result with 100% natural Latin American Spanish pronunciation.
  * - Uses the unified Web Audio API channel (`AudioContext`) shared with the chime.
- * - Enforces a 2.5s network timeout: if the connection is slow, immediately falls back
+ * - Shares a single pre-fetched chunk request (no duplicate retry on timeout/error) and falls back
  *   to the device's native `speechSynthesis` so announcements never stay silent.
  */
 export async function speakLotteryResult({
@@ -1040,12 +1226,17 @@ export async function speakLotteryResult({
     : `¡Atención! Resultado de ${spokenGameName}, sorteo de ${timePhrase}. Ganador: ${winnerPhrase}.`;
 
   const speechText = normalizeTextForSpeech(rawSpeechText);
+  const speechChunks = splitTextIntoSpeechChunks(speechText, 180);
 
-  // Pre-descargar el audio en paralelo mientras suena el timbre de 4 notas (ahorra ~450ms)
-  const prefetchPromise =
-    currentSettings.engine === "agency_voice" || currentSettings.engine === "online_hd"
-      ? fetchTtsArrayBufferWithCache(speechText, "es-US")
-      : null;
+  let prefetchAbortCtrl: AbortController | null = null;
+  let prefetchPromise: Promise<ArrayBuffer[] | null> | null = null;
+
+  if (currentSettings.engine === "agency_voice" || currentSettings.engine === "online_hd") {
+    prefetchAbortCtrl = new AbortController();
+    currentFetchAbort = prefetchAbortCtrl;
+    // Pre-descargar los fragmentos en paralelo mientras suena el timbre de 4 notas (ahorra ~450ms)
+    prefetchPromise = fetchTtsChunksWithCache(speechChunks, "es-US", prefetchAbortCtrl.signal);
+  }
 
   // Primero suena el timbre de alerta si está activo
   if (currentSettings.playChime) {
@@ -1054,22 +1245,27 @@ export async function speakLotteryResult({
   }
 
   if (currentSettings.engine === "agency_voice" || currentSettings.engine === "online_hd") {
-    // Wait for the parallel prefetch if still in progress (already bounded by 2.5s timeout)
-    await prefetchPromise;
+    const prefetchedBuffers = prefetchPromise ? await prefetchPromise : null;
+    if (prefetchAbortCtrl && currentFetchAbort === prefetchAbortCtrl) {
+      currentFetchAbort = null;
+    }
     if (myToken !== activeSpeechToken) return;
 
-    const playedOk = await playNaturalSpanishAudio(
-      speechText,
-      onStart,
-      onEnd,
-      myToken,
-      isAgencyStyle ? currentSettings.rate || 0.98 : currentSettings.rate,
-    );
-    if (playedOk || myToken !== activeSpeechToken) {
-      return;
+    if (prefetchedBuffers && prefetchedBuffers.length > 0) {
+      const playedOk = await playNaturalSpanishAudio(
+        speechText,
+        onStart,
+        onEnd,
+        myToken,
+        isAgencyStyle ? currentSettings.rate || 0.98 : currentSettings.rate,
+        prefetchedBuffers,
+      );
+      if (playedOk || myToken !== activeSpeechToken) {
+        return;
+      }
     }
 
-    // Respaldo inmediato al sintetizador nativo del navegador/Smart TV si el internet tardó > 2.5s o falló
+    // Respaldo inmediato al sintetizador nativo del navegador/Smart TV si el internet tardó o falló
     const fallbackOk = await speakWithBrowserSynthesis(
       speechText,
       currentSettings,
